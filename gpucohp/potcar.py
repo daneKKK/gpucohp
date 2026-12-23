@@ -13,6 +13,7 @@ Angstrom; projector rmax in Angstrom; psmaxn in 1/Angstrom (incl. 2pi).
 The reciprocal projector table is on q_i = i*psmaxn/100, i=0..99.
 """
 import re
+from itertools import islice
 import numpy as np
 _trapz = getattr(np, "trapezoid", None) or np.trapz
 from .constants import BOHR
@@ -20,7 +21,12 @@ from .constants import BOHR
 _float_re = re.compile(r"[-+]?\d*\.\d+(?:[EeDd][-+]?\d+)?|[-+]?\d+(?:[EeDd][-+]?\d+)?")
 
 
-def _floats(block):
+def _floats(block, count=None):
+    if count is not None:
+        # Radial blocks are followed by many other numeric tables. Stop at
+        # this block's last entry instead of repeatedly parsing the suffix.
+        entries = islice(_float_re.finditer(block), count)
+        return np.fromiter((float(m[0].replace("D", "E").replace("d", "e")) for m in entries), float)
     return np.array([float(x.replace("D", "E").replace("d", "e")) for x in _float_re.findall(block)])
 
 
@@ -99,7 +105,7 @@ class PawSpecies:
                 return None, start
             sub = rad[idx + len(name):]
             sub = sub.split("\n", 1)[1]
-            vals = _floats(sub)[:count]
+            vals = _floats(sub, count)
             return vals, idx + len(name)
 
         pos = 0

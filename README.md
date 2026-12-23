@@ -43,9 +43,28 @@ gpucohp .
 reads `WAVECAR`, `POTCAR`, `CONTCAR` (or `POSCAR`), `vasprun.xml` and
 `lobsterin`, and writes `ICOHPLIST.lobster`, `COHPCAR.lobster`, the COOP and
 COBI files, `DOSCAR.lobster`, `CHARGE.lobster`, `GROSSPOP.lobster` and
-`lobsterout`, in LOBSTER's formats. The VASP run needs what LOBSTER needs:
-`ISYM = -1`, `LWAVE = .TRUE.`, `NBANDS` at least the number of basis functions,
-and the standard (not gamma-only) executable. OUTCAR and KPOINTS are not needed.
+`lobsterout`, in LOBSTER's formats. The VASP run needs `vasp_std`,
+`LWAVE = .TRUE.`, and `NBANDS` at least the number of local basis functions.
+OUTCAR and KPOINTS are not needed.
+
+* **Symmetry (`ISYM = 0` and collinear `ISYM = 2`)**: reduced regular k-meshes
+  from `vasprun.xml` are expanded automatically in the atomic-orbital basis
+  (including collinear spin with `MAGMOM` and `ISMEAR = -5` tetrahedra) without
+  unfolding `WAVECAR`. Full-mesh runs (`ISYM = -1`) require no expansion; pass
+  `--no-symmetry` to disable automatic expansion. Non-collinear / SOC runs are
+  not supported for symmetry expansion. On full-rank projections, `ISYM = 2`
+  matches `ISYM = 0/-1` to `< 0.05 meV`; if a run reports `rank-deficient
+  projection`, the arbitrary completion of uncovered basis directions can differ
+  by tens of meV between reduced and full meshes (use a fuller basis with
+  polarisation functions or `--rank-deficient drop` to avoid that ambiguity).
+* **Fast ICOHP-only mode**: pass `--icohp-only` to compute `ICOHPLIST.lobster`
+  directly without evaluating energy-resolved spectra or secondary outputs.
+* **Batch processing**: pass multiple directories (`gpucohp frame01 frame02 ...`)
+  to process them sequentially in a single Python/CUDA session.
+* **Fixed-density band continuation**: if you already have a converged static
+  SCF with fewer bands (`LMAXMIX >= 4`), `gpucohp-restart <scf_dir> <target_dir> --bands N`
+  prepares an isolated `ICHARG = 11` continuation directory without modifying the
+  original SCF run.
 
 `lobsterin` keywords: `COHPstartEnergy`, `COHPendEnergy`, `COHPSteps`,
 `gaussianSmearingWidth`, `basisSet`, `basisFunctions`, `includeOrbitals`,

@@ -47,7 +47,7 @@ def _loewdin_orthonormalise(Cn, S, Sh, mode="complete", tol=1e-12):
     w, V = torch.linalg.eigh(O)
     wmin = w[..., 0].clamp(min=0).sqrt()
     C1 = Cn @ ((V * w.clamp(min=tol).rsqrt().unsqueeze(-2).to(V.dtype)) @ V.mH)
-    bad = w[..., 0] < tol * w[..., -1]
+    bad = w[..., 0] <= tol * w[..., -1].clamp_min(1)
     if bad.any():
         single = Cn.dim() == 2
         Xb = (Sh @ Cn).unsqueeze(0) if single else (Sh @ Cn)[bad]
@@ -61,9 +61,11 @@ def _loewdin_orthonormalise(Cn, S, Sh, mode="complete", tol=1e-12):
         fix = torch.linalg.solve(Shb, W)
         if single:
             C1 = fix[0]
+            wmin = sv[0, -1]
         else:
             C1 = C1.clone()
             C1[bad] = fix
+            wmin[bad] = sv[:, -1]
     return C1, wmin
 
 
@@ -105,25 +107,27 @@ class ProjectionEngine:
         offs = np.cumsum([0] + [sp.nproj_total for sp in paw.species])
         self.proj_type = torch.tensor([offs[isp] + ip for (ia, isp, ip, l, m) in paw.plist], device=dev)
         self.proj_atom = torch.tensor([p[0] for p in paw.plist], device=dev)
-        self.proj_l = torch.tensor([p[3] for p in paw.plist], device=dev)
-        self.proj_m = torch.tensor([p[4] for p in paw.plist], device=dev)
+        self.proj_ylm, self.proj_il = self._angular_indices(
+            [p[3] for p in paw.plist], [p[4] for p in paw.plist])
         self.bas_rad = torch.tensor(basis.iradial, device=dev)
         self.bas_atom = torch.tensor(basis.iatom, device=dev)
-        self.bas_l = torch.tensor(basis.l, device=dev)
-        self.bas_m = torch.tensor(basis.m, device=dev)
+        self.bas_ylm, self.bas_il = self._angular_indices(basis.l, basis.m)
         self.tau = torch.tensor(st.cart, device=dev, dtype=rd)
         self.Qfull = torch.tensor(paw.Qfull, device=dev, dtype=cd)
         self.rec = torch.tensor(self.wav.rec_lattice, device=dev, dtype=rd)
         self.omega = st.volume
         self.lmax = int(max(int(basis.l.max()), max(p[3] for p in paw.plist)))
         # overlap lattice sum data: species-pair groups of blocks with flat scatter indices
-        self.S_groups = [(torch.tensor(g["blocks"], device=dev, dtype=cd),
+        self.S_groups = None if hasattr(self.ov, "device_sk") else [(torch.tensor(g["blocks"], device=dev, dtype=cd),
                           torch.tensor(g["N"], device=dev, dtype=rd),
                           torch.tensor(g["flat"], device=dev, dtype=torch.long))
                          for g in self.ov.groups.values()]
         # augmentation blocks
         self.A_blocks = [(torch.tensor(b, device=dev, dtype=cd), N, ia_mu, ia_a)
                          for b, N, ia_mu, ia_a in zip(self.aug.blocks, self.aug.Nimg, self.aug.mu_atom, self.aug.a_atom)]
+        self.onsite_A = None
+        if self.aug.mode == "onsite":
+            self.onsite_A = torch.block_diag(*(b for b, *_ in self.A_blocks))
 
     # ------------------------------------------------------------------
     def _interp(self, table, q):
@@ -134,30 +138,36 @@ class ProjectionEngine:
         t = (x - i0.to(x.dtype)).unsqueeze(0)
         return table[:, i0] * (1 - t) + table[:, i0 + 1] * t
 
+    def _angular_indices(self, orders, columns):
+        """Column indices in the packed s,p,d,... table and Fourier phases."""
+        lm = np.asarray(orders, dtype=np.int64)**2 + np.asarray(columns, dtype=np.int64)
+        phase = [(-1j) ** int(ell) for ell in orders]
+        return (torch.as_tensor(lm, device=self.device),
+                torch.tensor(phase, device=self.device, dtype=self.cdtype)[:, None])
+
     def _atom_centered_pw(self, qcart, which):
         """PW coefficients of Bloch sums of atom-centred functions.
         which='basis' or 'proj'. Returns (nfunc, npl) complex."""
-        rd, cd = self.rdtype, self.cdtype
         qn = torch.linalg.norm(qcart, dim=1)
-        Y = [real_ylm(l, qcart) for l in range(self.lmax + 1)]                  # each (npl, 2l+1)
+        harmonics = torch.cat([real_ylm(ell, qcart) for ell in range(self.lmax + 1)], dim=1).T.contiguous()
         if which == "basis":
-            rad = self._interp(self.Rt_tab, qn)[self.bas_rad]                     # (nb, npl)
-            l, m, atom = self.bas_l, self.bas_m, self.bas_atom
+            table, rows = self.Rt_tab, self.bas_rad
+            lm, il, atom = self.bas_ylm, self.bas_il, self.bas_atom
             pref = 4 * math.pi / math.sqrt(self.omega)
         else:
-            rad = self._interp(self.pq_tab, qn)[self.proj_type]                   # (nproj, npl)
-            l, m, atom = self.proj_l, self.proj_m, self.proj_atom
+            table, rows = self.pq_tab, self.proj_type
+            lm, il, atom = self.proj_ylm, self.proj_il, self.proj_atom
             pref = 1.0 / math.sqrt(self.omega)
-        ylm = torch.empty_like(rad)
-        for ll in range(self.lmax + 1):
-            sel = l == ll
-            if sel.any():
-                ylm[sel] = Y[ll][:, m[sel]].T
-        phase = torch.exp(-1j * (self.tau[atom] @ qcart.T).to(cd))              # (nfunc, npl)
-        il = torch.tensor([(-1j) ** int(x) for x in l.tolist()], device=self.device, dtype=cd).unsqueeze(1)
-        return pref * il * ylm.to(cd) * rad.to(cd) * phase
+        # Each site has one plane-wave phase, shared by all its channels.
+        # Gather real amplitudes before promoting to the complex output.
+        amplitude = self._interp(table, qn).index_select(0, rows)
+        amplitude.mul_(harmonics.index_select(0, lm))
+        phase = torch.exp(-1j * (self.tau @ qcart.T))
+        return phase.index_select(0, atom).mul_(pref * il).mul_(amplitude)
 
     def Sk(self, kfrac):
+        if self.S_groups is None:
+            return self.ov.device_sk(kfrac, self.cdtype)
         nb = self.nbasis
         S = torch.zeros(nb * nb, device=self.device, dtype=self.cdtype)
         for blocks, N, flat in self.S_groups:
@@ -166,6 +176,8 @@ class ProjectionEngine:
         return S.reshape(nb, nb)
 
     def Ak(self, kfrac):
+        if self.onsite_A is not None:
+            return self.onsite_A
         nb, npj = self.nbasis, self.paw.nproj
         A = torch.zeros((nb, npj), device=self.device, dtype=self.cdtype)
         for blk, N, ia_mu, ia_a in self.A_blocks:
@@ -190,7 +202,7 @@ class ProjectionEngine:
         G = torch.tensor(wav.gvectors(ik), device=dev, dtype=rd)
         kfrac = torch.tensor(wav.kpoints[ik], device=dev, dtype=rd)
         qcart = (G + kfrac) @ self.rec
-        C = torch.tensor(wav.coeffs(ispin, ik)[: self.Nb], device=dev).to(cd)      # (Nb, npl)
+        C = torch.tensor(wav.coeffs(ispin, ik, range(self.Nb)), device=dev, dtype=cd)
         # <chi|psi~> and <p|psi~>, accumulated over plane-wave chunks so that the
         # (nfunc x npl) coefficient arrays of large vacuum cells fit on the device
         npl = qcart.shape[0]
@@ -202,6 +214,11 @@ class ProjectionEngine:
             TB += self._atom_centered_pw(q, "basis").conj() @ Cc.T
             P += self._atom_centered_pw(q, "proj").conj() @ Cc.T
         T = TB + self.Ak(kfrac) @ P                                                # (nb, Nb)
+        return self.project_transfer(T, kfrac, ispin, ik)
+
+    def project_transfer(self, T, kfrac, ispin, ik):
+        """Polar projection from a precomputed transfer (including PAW augmentation)."""
+        dev, rd, cd, wav = self.device, self.rdtype, self.cdtype, self.wav
         S = self.Sk(kfrac)
         S = 0.5 * (S + S.mH)
         Cn = torch.linalg.solve(S, T)                                              # C = S^-1 T
@@ -229,7 +246,7 @@ class ProjectionEngine:
         for b, ik in enumerate(iks):
             n = len(Gs[b])
             G[b, :n] = torch.tensor(Gs[b], device=dev, dtype=rd)
-            C[b, :, :n] = torch.tensor(wav.coeffs(ispin, ik)[: self.Nb], device=dev).to(cd)
+            C[b, :, :n] = torch.tensor(wav.coeffs(ispin, ik, range(self.Nb)), device=dev, dtype=cd)
         kfrac = torch.tensor(wav.kpoints[list(iks)], device=dev, dtype=rd)               # (B,3)
         qcart = (G + kfrac[:, None, :]) @ self.rec                                        # (B, npl, 3)
         cb = self._atom_centered_pw(qcart.reshape(-1, 3), "basis").reshape(self.nbasis, B, npl).permute(1, 0, 2)

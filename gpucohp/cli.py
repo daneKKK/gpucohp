@@ -1,7 +1,7 @@
-"""Command-line driver:  python -m gpucohp [workdir] [--device cuda] [--basis-dir DIR]
+"""Command-line driver:  gpucohp [workdir ...] [--device cuda] [--icohp-only]
 
-Reads lobsterin, POSCAR, POTCAR, WAVECAR, vasprun.xml from the working
-directory and writes LOBSTER-compatible output files.
+Reads lobsterin, CONTCAR/POSCAR, POTCAR, WAVECAR, vasprun.xml from each
+working directory and writes LOBSTER-compatible output files.
 """
 import argparse
 import glob
@@ -14,7 +14,7 @@ import torch
 from . import __version__
 from .wavecar import Wavecar
 from .potcar import read_potcar
-from .structure import Structure
+from .structure import Structure, ATOMIC_NUMBER
 from .sto import read_lobster_basisfunctions, read_sto_file
 from .basis import LocalBasis
 from .paw import PawSetup
@@ -122,14 +122,15 @@ def valence_orbitals(labels, z, zval):
     return sorted(chosen, key=lambda o: (int(o[0]), lval[o[1]]))
 
 
-def main(argv=None):
+def parser():
     ap = argparse.ArgumentParser(prog="gpucohp")
-    ap.add_argument("workdir", nargs="?", default=".")
+    ap.add_argument("workdir", nargs="*", help="VASP run directories to process sequentially (default: current directory)")
+    ap.add_argument("--version", action="version", version=f"gpucohp {__version__}")
     ap.add_argument("--device", default=None, help="cpu | cuda (default: lobsterin 'device' or auto)")
     ap.add_argument("--basis-dir", default=None,
                     help="extra basis directory, searched before the user library and the shipped sets")
     ap.add_argument("--rmax-overlap", type=float, default=None, help="lattice-sum cut-off for overlaps (A)")
-    ap.add_argument("--nbands", type=int, default=None)
+    ap.add_argument("--nbands", type=int, default=None, help="number of WAVECAR bands to project")
     ap.add_argument("--single", action="store_true", help="complex64 arithmetic on the device")
     ap.add_argument("--integration", choices=("auto", "gaussian", "tetrahedron"), default="auto",
                     help="energy integration: tetrahedra when VASP used them (ISMEAR=-5), else Gaussian (default auto)")
@@ -140,9 +141,50 @@ def main(argv=None):
                          "or those of gpucohp's energy integration")
     ap.add_argument("--rank-deficient", choices=("complete", "drop"), default="complete",
                     help="bands that leave a basis direction uncovered: complete it (default) or leave it empty")
+    ap.add_argument("--icohp-only", action="store_true",
+                    help="compute and write ICOHPLIST.lobster directly, skipping spectra, COOP/COBI, DOS and charges")
+    ap.add_argument("--symmetry", action=argparse.BooleanOptionalAction, default=None,
+                    help="expand reduced regular k meshes from vasprun.xml (default: automatic)")
+    ap.add_argument("--symprec", type=float, default=None,
+                    help="symmetry tolerance for space-group expansion (default: SYMPREC from vasprun.xml)")
+    return ap
+
+
+def main(argv=None):
+    ap = parser()
     args = ap.parse_args(argv)
-    os.chdir(args.workdir)
-    log = Logger("lobsterout")
+    origin = os.getcwd()
+    for directory in args.workdir or ["."]:
+        try:
+            os.chdir(directory)
+            log = Logger("lobsterout")
+            try:
+                _run(ap, args, log)
+            finally:
+                log.f.close()
+        finally:
+            os.chdir(origin)
+
+
+def _projection_setup(args, li, st, species, basis, device, log):
+    paw = PawSetup(st, species)
+    aug = Augmentation(basis, st, paw, mode=li.augmentation, rmax_pair=8.0)
+
+    # ---- overlaps
+    rmax = args.rmax_overlap or max(r.rcut(1e-6) for r in basis.radials.values())
+    log(f"calculating two-centre overlaps (lattice sums up to {rmax:.1f} A)...")
+    t0 = time.time()
+    table = RadialFTTable(basis.radials)
+    overlap_type = TwoCenterOverlap
+    if torch.device(device).type == "cuda":
+        from .device_overlap import DeviceOverlap
+        overlap_type = DeviceOverlap
+    ov = overlap_type(basis, st, table, rmax_pair=rmax, log=log, device=device)
+    log(f"  {ov.n_entries} pair images, {time.time() - t0:.1f} s")
+    return paw, aug, ov
+
+
+def _run(ap, args, log):
     t_start = time.time()
     log(f"gpucohp {__version__} - GPU re-implementation of the LOBSTER projection scheme")
     log(f"starting in {os.getcwd()}")
@@ -158,12 +200,8 @@ def main(argv=None):
     # ---- input data
     st = Structure.from_poscar("CONTCAR" if os.path.exists("CONTCAR") else "POSCAR")   # LOBSTER uses VASP's (wrapped) positions
     species = read_potcar("POTCAR")
-    wav = Wavecar("WAVECAR")
-    log(wav.summary())
-    kw = read_kweights("vasprun.xml", nk=wav.nkpts)
     lib = load_basis_library(li.basisset, args.basis_dir, li.custom_sto,
                              elements=sorted(set(st.symbols)), log=log)
-    from .structure import ATOMIC_NUMBER
     req = {}
     for isp, el in enumerate(st.symbols):
         if el in li.basisfunctions:
@@ -190,37 +228,48 @@ def main(argv=None):
         bset = "koga" if el in lib.fallback else li.basisset
         log(f"{el} ({bset}) " + " ".join(f.name for f in basis.functions if f.element == el and f.iatom ==
                                          st.symbol_of_atom.index(el)))
-    if wav.nbands < basis.nbasis:
-        log(f"WARNING: only {wav.nbands} bands for {basis.nbasis} basis functions - pCOHP cannot be reconstructed")
-    elif wav.nbands > basis.nbasis:
-        log(f"INFO: PAW bands from {basis.nbasis + 1} upwards will be ignored")
-    paw = PawSetup(st, species)
-    aug = Augmentation(basis, st, paw, mode=li.augmentation, rmax_pair=8.0)
 
-    # ---- overlaps
-    rmax = args.rmax_overlap or max(r.rcut(1e-6) for r in basis.radials.values())
-    log(f"calculating two-centre overlaps (lattice sums up to {rmax:.1f} A)...")
-    t0 = time.time()
-    table = RadialFTTable(basis.radials)
-    ov = TwoCenterOverlap(basis, st, table, rmax_pair=rmax, log=log, device=device)
-    log(f"  {len(ov.entries)} pair images, {time.time() - t0:.1f} s")
+    wav = Wavecar("WAVECAR")
+    try:
+        log(wav.summary())
+        kw = read_kweights("vasprun.xml", nk=wav.nkpts)
+        retained = args.nbands if args.nbands is not None else min(wav.nbands, basis.nbasis)
+        if not 1 <= retained <= min(wav.nbands, basis.nbasis):
+            ap.error("--nbands must be positive and fit the WAVECAR and the basis")
+        if retained < basis.nbasis:
+            log(f"WARNING: only {retained} bands for {basis.nbasis} basis functions - pCOHP cannot be reconstructed")
+        elif wav.nbands > retained:
+            log(f"INFO: PAW bands from {retained + 1} upwards will be ignored")
 
-    # ---- projection
-    eng = ProjectionEngine(wav, st, basis, paw, aug, ov, device=device, dtype=dtype, nbands_use=args.nbands, log=log,
-                           rank_deficient=args.rank_deficient)
-    log("projecting...")
-    t0 = time.time()
-    eng.run(kw)
+        paw, aug, ov = _projection_setup(args, li, st, species, basis, device, log)
+
+        # ---- projection
+        eng = ProjectionEngine(wav, st, basis, paw, aug, ov, device=device, dtype=dtype, nbands_use=retained, log=log,
+                               rank_deficient=args.rank_deficient)
+        log("projecting...")
+        t0 = time.time()
+        eng.run(kw)
+    finally:
+        wav.close()
+
     log(f"projection finished in {time.time() - t0:.1f} s")
     nbad = sum(1 for s in range(wav.nspin) for ik in range(wav.nkpts) if eng.results[s][ik]["band_dev"] > 1e-5)
     if nbad:
-        log(f"WARNING: {nbad} of {wav.nkpts} k-points could not be orthonormalized with an accuracy of 1.0E-5.")
+        log(f"WARNING: {nbad} of {wav.nspin * wav.nkpts} spin/k blocks could not be orthonormalized with an accuracy of 1.0E-5.")
         out.write_bandoverlaps("bandOverlaps.lobster", eng)
     ndef = sum(1 for s in range(wav.nspin) for ik in range(wav.nkpts) if eng.results[s][ik]["min_sv"] < 1e-6)
     if ndef:
-        log(f"WARNING: at {ndef} k-points the retained bands leave a basis direction uncovered (rank-deficient "
-            f"projection); it was completed by the orthogonal complement, as LOBSTER does. Results there depend "
+        log(f"WARNING: at {ndef} spin/k blocks the retained bands leave a basis direction uncovered (rank-deficient "
+            f"projection); handled with --rank-deficient {args.rank_deficient}. Results there depend "
             f"on that completion; a basis that describes all retained bands (e.g. extra polarisation functions) avoids it.")
+
+    # ---- symmetry expansion (IBZ -> full mesh in AO basis)
+    if args.symmetry or (args.symmetry is None and os.path.isfile("vasprun.xml")):
+        from .symmetry import expand_vasp
+        eng = expand_vasp(eng, tol=args.symprec, automatic=args.symmetry is None)
+        if wav.nkpts != eng.wav.nkpts:
+            log(f"symmetry expansion: {wav.nkpts} -> {eng.wav.nkpts} k points")
+        wav = eng.wav
 
     # ---- analysis
     pairs = build_pairs(st, li)
@@ -251,34 +300,43 @@ def main(argv=None):
     else:
         log(f"abs. charge spilling: {100 * spill_c:6.2f}%")
         log(f"abs. total spilling:  {100 * spill_t:6.2f}%")
-    zval_atoms = np.array([species[st.species_of_atom[ia]].zval for ia in range(st.natoms)])
-    from .structure import ATOMIC_NUMBER
-    znum_atoms = np.array([ATOMIC_NUMBER.get(st.symbol_of_atom[ia], 0) for ia in range(st.natoms)])
-    if "dos" not in li.skip:
-        log(f"calculating pDOS... using {integ}")
-        dosr = [an.dos(s) for s in range(wav.nspin)]
-        out.write_doscar("DOSCAR.lobster", st, basis, dosr, eg, wav.efermi, znum_atoms)
-        log("writing DOSCAR.lobster...")
-    for kind, skipkey, car, ilist in (("coop", "coop", "COOPCAR.lobster", "ICOOPLIST.lobster"),
-                                      ("cohp", "cohp", "COHPCAR.lobster", "ICOHPLIST.lobster"),
-                                      ("cobi", "cobi", "COBICAR.lobster", "ICOBILIST.lobster")):
-        if skipkey in li.skip or not pairs:
-            continue
-        log(f"calculating p{kind.upper()}s...")
-        t0 = time.time()
-        res = [an.bonding(kind, s) for s in range(wav.nspin)]
-        out.write_car(car, kind, st, basis, pairs, res, eg, wav.efermi, all_points=tet is not None)
-        out.write_ilist(ilist, kind, st, basis, pairs, res)
-        log(f"writing {car} and {ilist} ({time.time() - t0:.1f} s)")
-    if "populationanalysis" not in li.skip:
-        pops = [an.populations(s) for s in range(wav.nspin)]
-        mull, loew = sum(p[0] for p in pops), sum(p[1] for p in pops)
-        ma, la = an.atom_populations(mull, loew)
-        out.write_charge("CHARGE.lobster", st, ma, la, zval_atoms)
-        if "grosspopulation" not in li.skip:
-            out.write_grosspop("GROSSPOP.lobster", st, basis, [p[0] for p in pops], [p[1] for p in pops])
-        log(f"number of electrons recovered by projection: {ma.sum():.4f} of {zval_atoms.sum():g}")
-        log("writing CHARGE.lobster and GROSSPOP.lobster...")
+
+    if args.icohp_only:
+        if "cohp" not in li.skip and pairs:
+            log(f"calculating ICOHPs... using {integ}")
+            t0 = time.time()
+            res = [an.icohp(s) for s in range(wav.nspin)]
+            out.write_ilist("ICOHPLIST.lobster", "cohp", st, basis, pairs, res)
+            log(f"writing ICOHPLIST.lobster ({time.time() - t0:.1f} s)")
+    else:
+        zval_atoms = np.array([species[st.species_of_atom[ia]].zval for ia in range(st.natoms)])
+        znum_atoms = np.array([ATOMIC_NUMBER.get(st.symbol_of_atom[ia], 0) for ia in range(st.natoms)])
+        if "dos" not in li.skip:
+            log(f"calculating pDOS... using {integ}")
+            dosr = [an.dos(s) for s in range(wav.nspin)]
+            out.write_doscar("DOSCAR.lobster", st, basis, dosr, eg, wav.efermi, znum_atoms)
+            log("writing DOSCAR.lobster...")
+        for kind, skipkey, car, ilist in (("coop", "coop", "COOPCAR.lobster", "ICOOPLIST.lobster"),
+                                          ("cohp", "cohp", "COHPCAR.lobster", "ICOHPLIST.lobster"),
+                                          ("cobi", "cobi", "COBICAR.lobster", "ICOBILIST.lobster")):
+            if skipkey in li.skip or not pairs:
+                continue
+            log(f"calculating p{kind.upper()}s...")
+            t0 = time.time()
+            res = [an.bonding(kind, s) for s in range(wav.nspin)]
+            out.write_car(car, kind, st, basis, pairs, res, eg, wav.efermi, all_points=tet is not None)
+            out.write_ilist(ilist, kind, st, basis, pairs, res)
+            log(f"writing {car} and {ilist} ({time.time() - t0:.1f} s)")
+        if "populationanalysis" not in li.skip:
+            pops = [an.populations(s) for s in range(wav.nspin)]
+            mull, loew = sum(p[0] for p in pops), sum(p[1] for p in pops)
+            ma, la = an.atom_populations(mull, loew)
+            out.write_charge("CHARGE.lobster", st, ma, la, zval_atoms)
+            if "grosspopulation" not in li.skip:
+                out.write_grosspop("GROSSPOP.lobster", st, basis, [p[0] for p in pops], [p[1] for p in pops])
+            log(f"number of electrons recovered by projection: {ma.sum():.4f} of {zval_atoms.sum():g}")
+            log("writing CHARGE.lobster and GROSSPOP.lobster...")
+
     if lib.fallback or li.unsupported:
         log("")
         if lib.fallback:

@@ -69,13 +69,26 @@ def real_ylm(l, v, eps=1e-30):
             math.sqrt(105.0 / (16 * pi)) * z * (x * x - y * y),
             c3 * x * (x * x - 3 * y * y),
         ])
-    # general l > 3 (numpy only): real combinations of scipy complex harmonics.
-    # Only used internally (Gaunt coefficients / Y_LM(d)), so the sign convention
-    # merely has to be consistent between those two uses.
+    # General l > 3: real combinations of spherical harmonics.
     if xp is not np:
-        raise ValueError("l > 3 only supported for numpy input")
+        # Associated Legendre recursion without the Condon-Shortley sign.
+        # (x + iy)^m already contains sin(theta)^m so the poles are regular.
+        cols = [None] * (2 * l + 1)
+        p, q = ones, xp.zeros_like(ones)
+        for m in range(l + 1):
+            low, high = xp.zeros_like(z), ones
+            for j in range(m + 1, l + 1):
+                low, high = high, ((2*j - 1) * z * high - (j+m-1) * low) / (j-m)
+            norm = math.sqrt((2*l + 1) * math.factorial(l-m) / (4*pi*math.factorial(l+m)))
+            factor = norm * (math.sqrt(2.0) if m else 1.0) * high
+            cols[l+m] = factor * p
+            if m:
+                cols[l-m] = factor * q
+            p, q = (2*m+1) * (p*x-q*y), (2*m+1) * (p*y+q*x)
+        return stack(cols)
     from scipy import special as _sp
-    theta = np.arccos(np.clip(z, -1.0, 1.0))
+    # arccos(z) can invent a tilt of order sqrt(eps) on an exact axis.
+    theta = np.arctan2(np.hypot(x, y), z)
     phi = np.arctan2(y, x)
     cols = []
     for m in range(-l, l + 1):

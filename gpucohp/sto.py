@@ -78,7 +78,18 @@ def _prim_ft(n, l, a, q):
     out = np.empty_like(q)
     small = q < 1e-12
     z = -(q[~small] / a) ** 2
-    f = hyp2f1(s / 2.0, (s + 1) / 2.0, nu + 1, z)
+    # Euler transformation makes one numerator parameter a nonpositive
+    # integer for STOs. Evaluate the terminating series with Horner's rule.
+    if n >= l and n == int(n) and n <= 24:
+        u, v = (l + 1 - n) / 2., (l - n) / 2.
+        f = np.ones_like(z)
+        for k in range(int(n-l)//2, 0, -1):
+            f *= z
+            f *= ((u+k-1)*(v+k-1)) / (k*(nu+k))
+            f += 1.
+        f /= (1. - z) ** (n+1)
+    else:
+        f = hyp2f1(s / 2.0, (s + 1) / 2.0, nu + 1, z)
     # sqrt(pi/(2q)) * (q/2)^(l+1/2) = sqrt(pi)/2^(l+1) * q^l
     out[~small] = math.sqrt(math.pi) / 2 ** (l + 1) * q[~small] ** l * pref * f
     if small.any():

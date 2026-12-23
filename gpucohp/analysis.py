@@ -103,8 +103,11 @@ class Analysis:
         """Integrated tetrahedron weights (nk*Nb, nE) on the energy grid, cached per spin."""
         if s not in self._tetW:
             from .tetra import state_weights
-            eig = self.wav.eig[s, :, :self.Nb] - self.efermi
+            eig = getattr(self.eng, "ibz_eig", self.wav.eig)[s, :, :self.Nb] - self.efermi
             W = state_weights(eig, self.tetra, self.eg.E, scheme=self.tetra_scheme, device=self.device)
+            if hasattr(self.eng, "ibz_parent"):
+                parent = torch.as_tensor(self.eng.ibz_parent, device=self.device)
+                W = W[parent] / torch.bincount(parent)[parent, None, None]
             self._tetW[s] = W.reshape(-1, self.eg.n)
         return self._tetW[s]
 
@@ -154,6 +157,65 @@ class Analysis:
         return out
 
     # ------------------------------------------------------------------
+    def icohp(self, s, key="H2", identity_shift=0.0):
+        """ICOHP at EF without building energy-dependent or pair-by-band arrays."""
+        h = self.realspace_blocks(s, key)
+        c = torch.as_tensor(self._stack(s, "C2"), device=self.device)
+        f = torch.as_tensor(self.occupations(s), device=self.device, dtype=c.real.dtype)
+        density = ((c * f[:, None, :]) @ c.mH).cpu().numpy()
+        values = np.empty(len(self.pairs))
+        orbital = []
+        for ip, pair in enumerate(self.pairs):
+            a, b = self.basis.atom_slices[pair.iA], self.basis.atom_slices[pair.iB]
+            phase = np.exp(-2j * np.pi * (self.wav.kpoints @ pair.cell))
+            p = np.einsum("k,kab->ab", self.w * phase, density[:, a, b])
+            if identity_shift and pair.iA == pair.iB:
+                # A coarse mesh can alias a translated self-pair onto the origin.
+                h[ip] += np.eye(a.stop - a.start) * (identity_shift * (self.w @ phase))
+            block = self.spin_factor * np.real(p.conj() * h[ip])
+            values[ip] = block.sum()
+            orbital.append(block if pair.orbitalwise else None)
+        return dict(at_ef=values, orb_at_ef=orbital)
+
+    def _atom_curves(self, s, key, blocks, chunk):
+        """Contract equal-size site pairs together without a pair x orbital x orbital x state tensor."""
+        nk, nb = self.wav.nkpts, self.Nb
+        dev = self.device
+        grid = torch.as_tensor(self.eg.E, device=dev)
+        result = grid.new_zeros((len(blocks), self.eg.n * 2 + 1))
+        groups = {}
+        for ip, block in enumerate(blocks):
+            groups.setdefault(block.shape, []).append(ip)
+        batches = []
+        for (na, nc), ids in groups.items():
+            def indices(site, size):
+                offsets = [self.basis.atom_slices[getattr(self.pairs[i], site)].start for i in ids]
+                return torch.as_tensor(offsets, device=dev)[:, None] + torch.arange(size, device=dev)
+
+            cells = np.array([self.pairs[i].cell for i in ids])
+            phase = np.exp(2j * np.pi * (cells @ self.wav.kpoints.T))
+            batches.append((torch.as_tensor(ids, device=dev), indices("iA", na), indices("iB", nc),
+                            torch.as_tensor(np.stack([blocks[i] for i in ids]), device=dev),
+                            torch.as_tensor(phase, device=dev)))
+        for start in range(0, nk, chunk):
+            ks = range(start, min(start + chunk, nk))
+            c = torch.as_tensor(np.stack([self.eng.results[s][k][key] for k in ks]), device=dev)
+            c = c.transpose(0, 1).reshape(self.nb, -1).to(torch.complex128)
+            g, gi, ef = self._weights(s, start, len(ks), grid)
+            weights = torch.cat((g, gi, ef[None, :])).T
+            for ids, left, right, matrix, phase in batches:
+                # Bound gather buffers even for dense meshes and large cells.
+                size = max(1, 2**21 // (c.shape[1] * max(matrix.shape[1:])))
+                for begin in range(0, len(ids), size):
+                    j = slice(begin, begin + size)
+                    v = torch.bmm(matrix[j].to(c.dtype), c[right[j]])
+                    v = (c[left[j]].conj() * v).sum(1).view(-1, len(ks), nb)
+                    v = (v * phase[j, start:start + len(ks), None]).real.flatten(1)
+                    result[ids[j]] += v @ weights
+        values = (result * self.spin_factor).cpu().numpy()
+        return dict(atom=values[:, :self.eg.n], atom_int=values[:, self.eg.n:-1], at_ef=values[:, -1],
+                    orb=[None]*len(blocks), orb_int=[None]*len(blocks), orb_at_ef=[None]*len(blocks))
+
     def bonding(self, kind, s, chunk=128):
         """Energy-resolved curves for all pairs.
         kind in {'cohp','coop','cobi'}. Returns dict with per-pair arrays:
@@ -167,6 +229,8 @@ class Analysis:
             blocks = self.realspace_blocks(s, "S")
         else:
             blocks = [np.conj(b) for b in self.realspace_blocks(s, "P2")]
+        if blocks and not any(p.orbitalwise for p in self.pairs):
+            return self._atom_curves(s, Ckey, blocks, chunk)
         nk, Nb, nE = self.wav.nkpts, self.Nb, self.eg.n
         dev = self.device
         kf = self.wav.kpoints

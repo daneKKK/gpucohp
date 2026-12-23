@@ -34,18 +34,22 @@ class RadialFTTable:
         return self.keys.index(key)
 
 
+def radial_product(table, ir1, ir2, tol=1e-9):
+    """Trapezoidal radial product with the same per-pair cutoff on CPU and GPU."""
+    q = table.q
+    w = np.full_like(q, table.dq)
+    w[0] = w[-1] = 0.5 * table.dq
+    prod = w * q * q * table.Rt[ir1] * table.Rt[ir2]
+    nz = np.flatnonzero(np.abs(prod) > tol * np.abs(prod).max())
+    return prod[:nz[-1] + 2] if len(nz) else prod
+
+
 class PairIntegralTable:
     """I_L(d) for one radial pair, all needed L, as cubic splines on a d grid."""
 
     def __init__(self, table, ir1, ir2, Lvals, dmax, dstep=0.02, tol=1e-9, chunk=512, device=None):
-        q = table.q
-        w = np.full_like(q, table.dq)
-        w[0] = w[-1] = 0.5 * table.dq
-        prod = w * q * q * table.Rt[ir1] * table.Rt[ir2]
-        amax = np.abs(prod).max()
-        nz = np.where(np.abs(prod) > tol * amax)[0]
-        nq = min(len(q), nz[-1] + 2) if len(nz) else len(q)
-        q, prod = q[:nq], prod[:nq]
+        prod = radial_product(table, ir1, ir2, tol)
+        q = table.q[:len(prod)]
         self.d = np.arange(0.0, dmax + 2 * dstep, dstep)
         self.Lvals = list(Lvals)
         self.splines = {}

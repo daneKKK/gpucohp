@@ -8,6 +8,7 @@ dependencies:
   - python=3.12
   - numpy
   - scipy
+  - spglib
   - pytorch=2.8.0=cuda129*
   - pip
   - pip:

@@ -49,8 +49,9 @@ def write_car(path, kind, structure, basis, pairs, res_per_spin, egrid, efermi, 
                 else:
                     data += [r["orb"][ip][i, j], r["orb_int"][ip][i, j]]
         arr = np.array(data).T
+        fmt = "%9.5f " * arr.shape[1] + "\n"
         for row in (arr if all_points else arr[1:]):   # Gaussian mode: LOBSTER omits the first grid point
-            f.write(" ".join(f"{v:9.5f}" for v in row) + " \n")
+            f.write(fmt % tuple(row.tolist()))
 
 
 def write_ilist(path, kind, structure, basis, pairs, res_per_spin):
@@ -134,6 +135,16 @@ def write_grosspop(path, structure, basis, mull, loew):
             f.write(f"{'':15s}{'total':>15s}" + "".join(f"{v[sl].sum():15.2f}" for v, _ in cols) + "\n\n\n")
 
 
+def _write_overlap(f, s, k, r):
+    matrix = np.abs(r["Oorth"])
+    f.write(f"Overlap Matrix (abs) of the orthonormalized projected bands for spin {s + 1}\n")
+    f.write(" at k-point " + " ".join(f"{x:g}" for x in k) + "\n")
+    f.write(f"maxDeviation is: {r['band_dev']:g}\n")
+    fmt = " ".join(["%11.6g"] * matrix.shape[1]) + "\n"
+    for row in matrix:
+        f.write(fmt % tuple(row.tolist()))
+
+
 def write_bandoverlaps(path, engine, threshold=1e-5):
     wav = engine.wav
     n = 0
@@ -144,10 +155,5 @@ def write_bandoverlaps(path, engine, threshold=1e-5):
                 if r["band_dev"] <= threshold:
                     continue
                 n += 1
-                O = np.abs(r["Oorth"])
-                f.write(f"Overlap Matrix (abs) of the orthonormalized projected bands for spin {s + 1}\n")
-                f.write(" at k-point " + " ".join(f"{x:g}" for x in wav.kpoints[ik]) + "\n")
-                f.write(f"maxDeviation is: {r['band_dev']:g}\n")
-                for row in O:
-                    f.write(" ".join(f"{v:11.6g}" for v in row) + "\n")
+                _write_overlap(f, s, wav.kpoints[ik], r)
     return n

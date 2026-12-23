@@ -45,12 +45,17 @@ class Augmentation:
         self.mu_atom = []
         self.a_atom = []
         Ymax = max(int(max(basis.l)), max(p[3] for p in paw.plist))
+        onsite = {}
         for (ia_mu, ia_a, N, D, dist) in table:
             isp = st.species_of_atom[ia_a]
+            if mode == "onsite" and isp in onsite:
+                self.blocks.append(onsite[isp])
+                self.Nimg.append(N)
+                self.mu_atom.append(ia_mu)
+                self.a_atom.append(ia_a)
+                continue
             sph = self.sphere[isp]
             r = sph["r"]
-            # points r_j * rhat_k + D  -> STO argument
-            X = r[:, None, None] * pts[None, :, :] + D[None, None, :]      # (nr, nang, 3)
             blk = np.zeros((basis.atom_slices[ia_mu].stop - basis.atom_slices[ia_mu].start,
                             paw.atom_proj_slices[ia_a].stop - paw.atom_proj_slices[ia_a].start))
             mu_funcs = range(basis.atom_slices[ia_mu].start, basis.atom_slices[ia_mu].stop)
@@ -63,9 +68,12 @@ class Augmentation:
                         _, _, ipr, l, m = paw.plist[ip]
                         if l == f.radial.l and m == f.m:
                             blk[jmu, jp] = _trapz(r * Rr * sph["du"][ipr], r)
+                if mode == "onsite":
+                    onsite[isp] = blk
                 self.blocks.append(blk); self.Nimg.append(N); self.mu_atom.append(ia_mu); self.a_atom.append(ia_a)
                 continue
             # evaluate each unique radial on atom mu once
+            X = r[:, None, None] * pts[None, :, :] + D[None, None, :]
             Xn = np.linalg.norm(X, axis=-1)                                 # (nr, nang)
             Yx = {l: real_ylm(l, X) for l in range(int(max(basis.l)) + 1)}   # (nr,nang,2l+1)
             Yr = {l: real_ylm(l, pts) for l in range(Ymax + 1)}            # (nang, 2l+1)

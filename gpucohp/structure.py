@@ -62,6 +62,24 @@ class Structure:
         T = N @ self.lattice
         return N, T
 
+    def distance_arrays(self, rmax):
+        """Vectorized image list in the same (atom, atom, translation) order as distance_table."""
+        indices, translations = self.images_within(rmax + 1e-9)
+        images = self.cart[:, None, :] + translations[None, :, :]
+        ia, ib, t, vectors, distances = [], [], [], [], []
+        # Limit the temporary displacement array even for large vacuum cells.
+        chunk = max(1, 500_000 // (self.natoms * len(indices)))
+        for start in range(0, self.natoms, chunk):
+            d = images[None] - self.cart[start:start+chunk, None, None, :]
+            d2 = np.einsum("...i,...i->...", d, d)
+            a, b, n = np.where(d2 <= rmax * rmax)
+            ia.append(a + start)
+            ib.append(b)
+            t.append(indices[n])
+            vectors.append(d[a, b, n])
+            distances.append(np.sqrt(d2[a, b, n]))
+        return tuple(np.concatenate(parts) for parts in (ia, ib, t, vectors, distances))
+
     def distance_table(self, rmax):
         """List of (iA, iB, N(3 ints), d(3) cart, |d|) for all atom pairs and lattice
         images with |d| <= rmax, d = tau_B + N.A - tau_A (includes the on-site d=0 entries)."""

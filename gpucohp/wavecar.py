@@ -42,6 +42,10 @@ class Wavecar:
         self._read_headers()
 
     # ------------------------------------------------------------------
+    def close(self):
+        """Release the file descriptor. Header data remain available for analysis."""
+        self._f.close()
+
     def _grid_bounds(self):
         # maximum G index along each reciprocal vector so that |G| <= Gcut
         gcut = np.sqrt(self.encut / HSQDTM)   # 1/A (includes 2pi)
@@ -103,8 +107,21 @@ class Wavecar:
         npl = self.nplane[ispin, ik]
         if bands is None:
             bands = range(nb)
-        out = np.empty((len(bands), npl), dtype=np.complex128)
         base = 2 + ispin * self.nkpts * (nb + 1) + ik * (nb + 1) + 1
+        # One sequential read per contiguous run including record padding.
+        # In particular, do not issue hundreds of tiny seeks on a parallel FS.
+        if isinstance(bands, range) and bands.step == 1 and len(bands):
+            item = np.dtype(self.cdtype).itemsize
+            stride, rem = divmod(self.recl, item)
+            if not rem and npl <= stride and 0 <= bands.start and bands.stop <= nb:
+                count = (len(bands)-1) * stride + npl
+                self._f.seek((base + bands.start) * self.recl)
+                raw = np.fromfile(self._f, dtype=self.cdtype, count=count)
+                if len(raw) != count:
+                    raise ValueError("Truncated WAVECAR band block")
+                arr = np.ndarray((len(bands), npl), dtype=self.cdtype, buffer=raw, strides=(self.recl, item))
+                return np.ascontiguousarray(arr, dtype=np.complex128)
+        out = np.empty((len(bands), npl), dtype=np.complex128)
         for i, b in enumerate(bands):
             self._f.seek((base + b) * self.recl)
             out[i] = np.fromfile(self._f, dtype=self.cdtype, count=npl)
